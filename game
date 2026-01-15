@@ -1,0 +1,573 @@
+/* gameCore.js
+   Headless, deterministic tactical combat core (Herbalist Em prototype).
+   - No PlayCanvas, no DOM, no rendering.
+   - Pure-ish: dispatch returns { state, events } and does not print.
+   - Deterministic RNG stored in state.
+*/
+
+/* =========================
+   Helpers
+========================= */
+function clamp(min, max, v) { return Math.max(min, Math.min(max, v)); }
+function manhattan(a, b) { return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }
+function idx(w, x, y) { return y * w + x; }
+function inBounds(w, h, x, y) { return x >= 0 && y >= 0 && x < w && y < h; }
+
+/* =========================
+   Deterministic RNG (mulberry32)
+   We store { seed, draws } and advance by draws.
+========================= */
+function mulberry32(seed) {
+  let t = seed >>> 0;
+  return function next() {
+    t += 0x6D2B79F5;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function rngFloat(state) {
+  const s = state.rng.seed >>> 0;
+  const d = state.rng.draws >>> 0;
+  const gen = mulberry32((s ^ (d * 0x9E3779B9)) >>> 0);
+  const v = gen();
+  return { v, rng: { seed: s, draws: d + 1 } };
+}
+function rngInt(state, minInclusive, maxInclusive) {
+  const { v, rng } = rngFloat(state);
+  const span = (maxInclusive - minInclusive + 1);
+  const n = minInclusive + Math.floor(v * span);
+  return { n, rng };
+}
+
+/* =========================
+   Selectors
+========================= */
+function getActingUnit(state) {
+  return state.units[state.combat.actingUnitId] || null;
+}
+
+function getValidMoves(state, unitId) {
+  const u = state.units[unitId];
+  if (!u || !u.alive) return [];
+  const g = state.combat.grid;
+  const res = [];
+  const maxD = Math.max(0, u.spd | 0);
+
+  for (let y = 0; y < g.h; y++) {
+    for (let x = 0; x < g.w; x++) {
+      const d = Math.abs(x - u.pos.x) + Math.abs(y - u.pos.y);
+      if (d === 0 || d > maxD) continue;
+      const i = idx(g.w, x, y);
+      if (!g.playableMask[i]) continue;
+      if (g.blocked[i]) continue;
+      if (isOccupied(state, x, y)) continue;
+      res.push({ x, y });
+    }
+  }
+  return res;
+}
+
+function getValidTargets(state, attackerId) {
+  const a = state.units[attackerId];
+  if (!a || !a.alive) return [];
+  const out = [];
+  for (const id in state.units) {
+    const u = state.units[id];
+    if (!u.alive) continue;
+    if (u.team !== a.team) out.push(u.id);
+  }
+  return out;
+}
+
+function isOccupied(state, x, y) {
+  for (const id in state.units) {
+    const u = state.units[id];
+    if (!u.alive) continue;
+    if (u.pos.x === x && u.pos.y === y) return true;
+  }
+  return false;
+}
+
+/* =========================
+   Core creation
+========================= */
+function createCombat(seed, config) {
+  // config: { gridW, gridH, playableMask?, blocked?, units: [...] }
+  const gridW = config.gridW | 0;
+  const gridH = config.gridH | 0;
+
+  const playableMask = config.playableMask || new Array(gridW * gridH).fill(true);
+  const blocked = config.blocked || new Array(gridW * gridH).fill(false);
+
+  const units = {};
+  (config.units || []).forEach((u) => {
+    units[u.id] = {
+      id: u.id,
+      team: u.team, name: u.name,
+      hp: u.hp, hpMax: u.hpMax,
+      mp: u.mp || 0, mpMax: u.mpMax || 0,
+      str: u.str || 0, wis: u.wis || 0,
+      def: u.def || 0, res: u.res || 0,
+      acc: u.acc || 0, eva: u.eva || 0,
+      spd: u.spd || 0, init: u.init || 0,
+      pos: { x: u.pos.x | 0, y: u.pos.y | 0 },
+      alive: u.alive !== false
+    };
+  });
+
+  let state = {
+    rng: { seed: (seed >>> 0), draws: 0 },
+    units,
+    combat: {
+      active: true,
+      round: 1,
+      grid: { w: gridW, h: gridH, playableMask, blocked },
+      turnOrder: [],
+      actingUnitId: null
+    }
+  };
+
+  // Roll initiative once at start
+  const ids = Object.keys(state.units).filter(id => state.units[id].alive);
+  const rolls = [];
+  for (const id of ids) {
+    const u = state.units[id];
+    const r = rngInt(state, 0, 20);
+    state = { ...state, rng: r.rng };
+    rolls.push({ id, score: (u.init | 0) + r.n, init: (u.init | 0) });
+  }
+  rolls.sort((a, b) => (b.score - a.score) || (b.init - a.init) || (a.id < b.id ? -1 : 1));
+  const order = rolls.map(r => r.id);
+
+  state = {
+    ...state,
+    combat: { ...state.combat, turnOrder: order, actingUnitId: order[0] || null }
+  };
+
+  return state;
+}
+
+/* =========================
+   Dispatch + Rules
+========================= */
+function dispatch(state, action, content) {
+  const events = [];
+  if (!state || !state.combat || !state.combat.active) {
+    return { state, events: [{ type: "LOG", text: "No active combat." }] };
+  }
+
+  switch (action.type) {
+    case "COMBAT/MOVE":
+      return moveUnit(state, action, events);
+
+    case "COMBAT/ATTACK":
+      return attack(state, action, events);
+
+    case "COMBAT/CAST_SPELL":
+      return castSpell(state, action, content || {}, events);
+
+    case "COMBAT/USE_ITEM":
+      return useItem(state, action, content || {}, events);
+
+    case "COMBAT/END_TURN":
+      return endTurn(state, events);
+
+    default:
+      events.push({ type: "LOG", text: `Unknown action: ${action.type}` });
+      return { state, events };
+  }
+}
+
+function requireActing(state, unitId, events) {
+  const acting = state.combat.actingUnitId;
+  if (unitId !== acting) {
+    events.push({ type: "LOG", text: `Not ${unitId}'s turn.` });
+    return false;
+  }
+  return true;
+}
+
+function moveUnit(state, action, events) {
+  const unitId = action.unitId;
+  const u = state.units[unitId];
+  if (!u || !u.alive) return { state, events: events.concat({ type: "LOG", text: "Invalid mover." }) };
+  if (!requireActing(state, unitId, events)) return { state, events };
+
+  const to = { x: action.to.x | 0, y: action.to.y | 0 };
+  const g = state.combat.grid;
+
+  if (!inBounds(g.w, g.h, to.x, to.y)) {
+    events.push({ type: "LOG", text: "Move out of bounds." });
+    return { state, events };
+  }
+  const i = idx(g.w, to.x, to.y);
+  if (!g.playableMask[i]) { events.push({ type: "LOG", text: "Tile not playable." }); return { state, events }; }
+  if (g.blocked[i]) { events.push({ type: "LOG", text: "Tile blocked." }); return { state, events }; }
+  if (isOccupied(state, to.x, to.y)) { events.push({ type: "LOG", text: "Tile occupied." }); return { state, events }; }
+
+  const dist = manhattan(u.pos, to);
+  if (dist > (u.spd | 0)) {
+    events.push({ type: "LOG", text: "Move too far." });
+    return { state, events };
+  }
+
+  const from = u.pos;
+  const newUnits = { ...state.units, [unitId]: { ...u, pos: { x: to.x, y: to.y } } };
+  const newState = { ...state, units: newUnits };
+  events.push({ type: "MOVE", unitId, from, to });
+  events.push({ type: "LOG", text: `${u.name} moves.` });
+  return { state: newState, events };
+}
+
+function attack(state, action, events) {
+  const attackerId = action.attackerId;
+  const targetId = action.targetId;
+
+  const a = state.units[attackerId];
+  const t = state.units[targetId];
+  if (!a || !a.alive || !t || !t.alive) {
+    events.push({ type: "LOG", text: "Invalid attacker/target." });
+    return { state, events };
+  }
+  if (!requireActing(state, attackerId, events)) return { state, events };
+  if (a.team === t.team) {
+    events.push({ type: "LOG", text: "Cannot attack ally." });
+    return { state, events };
+  }
+
+  // Hit chance
+  const hitChance = clamp(0.05, 0.95, 0.75 + ((a.acc - t.eva) * 0.05));
+  const rf = rngFloat(state);
+  let newState = { ...state, rng: rf.rng };
+  const hit = rf.v < hitChance;
+
+  let damage = 0;
+  if (hit) {
+    const r = rngInt(newState, 0, 2);
+    newState = { ...newState, rng: r.rng };
+    damage = Math.max(1, ((a.str - t.def) | 0) + r.n);
+  }
+
+  events.push({ type: "ATTACK", attackerId, targetId, hit, damage });
+  events.push({ type: "LOG", text: hit ? `${a.name} hits ${t.name} for ${damage}.` : `${a.name} misses ${t.name}.` });
+
+  if (!hit) return { state: newState, events };
+
+  const after = applyHpChange(newState, targetId, -damage, events);
+  return { state: after, events };
+}
+
+function castSpell(state, action, content, events) {
+  const casterId = action.casterId;
+  const spellId = action.spellId;
+  const targetId = action.targetId;
+
+  const c = state.units[casterId];
+  const t = state.units[targetId];
+  if (!c || !c.alive || !t || !t.alive) {
+    events.push({ type: "LOG", text: "Invalid caster/target." });
+    return { state, events };
+  }
+  if (!requireActing(state, casterId, events)) return { state, events };
+
+  const spell = (content.spells && content.spells[spellId]) || null;
+  if (!spell) {
+    events.push({ type: "LOG", text: `Unknown spell: ${spellId}` });
+    return { state, events };
+  }
+
+  // Target validation
+  if (spell.target === "enemy" && c.team === t.team) {
+    events.push({ type: "LOG", text: "Spell must target an enemy." });
+    return { state, events };
+  }
+  if (spell.target === "ally" && c.team !== t.team) {
+    events.push({ type: "LOG", text: "Spell must target an ally." });
+    return { state, events };
+  }
+
+  const mpCost = spell.mpCost | 0;
+  if ((c.mp | 0) < mpCost) {
+    events.push({ type: "LOG", text: `${c.name} lacks MP.` });
+    events.push({ type: "CAST", casterId, spellId, targetId, failed: true });
+    return { state, events };
+  }
+
+  // Spend MP
+  let newState = applyMpChange(state, casterId, -mpCost, events);
+  events.push({ type: "CAST", casterId, spellId, targetId });
+  events.push({ type: "LOG", text: `${c.name} casts ${spell.name}.` });
+
+  if (spell.kind === "damage") {
+    const casterNow = newState.units[casterId];
+    const targetNow = newState.units[targetId];
+    const stat = (spell.scaling === "STR") ? (casterNow.str | 0) : (casterNow.wis | 0);
+    const dmg = Math.max(1, (spell.power | 0) + Math.floor(stat * 0.5) - (targetNow.res | 0));
+    events.push({ type: "DAMAGE", sourceId: casterId, targetId, amount: dmg, kind: "magic" });
+    newState = applyHpChange(newState, targetId, -dmg, events);
+    return { state: newState, events };
+  }
+
+  if (spell.kind === "heal") {
+    const heal = Math.max(1, spell.power | 0);
+    events.push({ type: "HEAL", sourceId: casterId, targetId, amount: heal });
+    newState = applyHpChange(newState, targetId, +heal, events);
+    return { state: newState, events };
+  }
+
+  // Buff placeholder
+  events.push({ type: "LOG", text: "Buff spells not implemented in this prototype." });
+  return { state: newState, events };
+}
+
+function useItem(state, action, content, events) {
+  const userId = action.userId;
+  const itemId = action.itemId;
+  const targetId = action.targetId;
+
+  const u = state.units[userId];
+  const t = state.units[targetId];
+  if (!u || !u.alive || !t || !t.alive) {
+    events.push({ type: "LOG", text: "Invalid user/target." });
+    return { state, events };
+  }
+  if (!requireActing(state, userId, events)) return { state, events };
+
+  const item = (content.items && content.items[itemId]) || null;
+  if (!item) {
+    events.push({ type: "LOG", text: `Unknown item: ${itemId}` });
+    return { state, events };
+  }
+
+  if (item.kind === "heal") {
+    const heal = Math.max(1, item.amount | 0);
+    events.push({ type: "USE_ITEM", userId, itemId, targetId });
+    events.push({ type: "LOG", text: `${u.name} uses ${item.name}.` });
+    const newState = applyHpChange(state, targetId, +heal, events);
+    return { state: newState, events };
+  }
+
+  events.push({ type: "LOG", text: "Item kind not implemented." });
+  return { state, events };
+}
+
+function endTurn(state, events) {
+  const currentId = state.combat.actingUnitId;
+  const current = state.units[currentId];
+  if (!current || !current.alive) {
+    // If acting unit died (rare), just advance.
+    return advanceTurn(state, events);
+  }
+
+  events.push({ type: "LOG", text: `${current.name} ends turn.` });
+  return advanceTurn(state, events);
+}
+
+function advanceTurn(state, events) {
+  const order = state.combat.turnOrder.slice();
+  if (order.length === 0) {
+    events.push({ type: "LOG", text: "No turn order." });
+    return { state, events };
+  }
+
+  // Find next alive
+  let idxNow = order.indexOf(state.combat.actingUnitId);
+  if (idxNow < 0) idxNow = 0;
+
+  let nextId = null;
+  for (let step = 1; step <= order.length; step++) {
+    const j = (idxNow + step) % order.length;
+    const cand = state.units[order[j]];
+    if (cand && cand.alive) { nextId = cand.id; break; }
+  }
+
+  // Round increment if we wrapped (approx)
+  const wrapped = nextId && (order.indexOf(nextId) <= idxNow);
+
+  let newCombat = { ...state.combat, actingUnitId: nextId };
+  if (wrapped) newCombat = { ...newCombat, round: (state.combat.round | 0) + 1 };
+
+  let newState = { ...state, combat: newCombat };
+
+  if (!nextId) {
+    // Nobody alive -> combat over (should be caught by win/lose checks)
+    newState = { ...newState, combat: { ...newState.combat, active: false } };
+    events.push({ type: "LOG", text: "Combat ends (no units alive)." });
+    return { state: newState, events };
+  }
+
+  events.push({ type: "TURN_START", unitId: nextId });
+  events.push({ type: "LOG", text: `Turn: ${newState.units[nextId].name}` });
+
+  // Win/Lose checks after advancing (optional)
+  const outcome = checkOutcome(newState);
+  if (outcome) {
+    newState = { ...newState, combat: { ...newState.combat, active: false } };
+    events.push({ type: "COMBAT_END", outcome });
+    events.push({ type: "LOG", text: `Combat ended: ${outcome}` });
+  }
+
+  return { state: newState, events };
+}
+
+function applyHpChange(state, unitId, delta, events) {
+  const u = state.units[unitId];
+  if (!u || !u.alive) return state;
+
+  const before = u.hp | 0;
+  const after = clamp(0, u.hpMax | 0, before + (delta | 0));
+  const realDelta = after - before;
+
+  const newU = { ...u, hp: after };
+  let newUnits = { ...state.units, [unitId]: newU };
+  let newState = { ...state, units: newUnits };
+
+  if (realDelta !== 0) {
+    events.push({ type: "HP_CHANGE", unitId, delta: realDelta, hpNow: after });
+  }
+
+  if (after <= 0 && u.alive) {
+    newUnits = { ...newState.units, [unitId]: { ...newU, alive: false, hp: 0 } };
+    newState = { ...newState, units: newUnits };
+    events.push({ type: "DEFEAT", unitId });
+    events.push({ type: "LOG", text: `${u.name} is defeated.` });
+
+    const outcome = checkOutcome(newState);
+    if (outcome) {
+      newState = { ...newState, combat: { ...newState.combat, active: false } };
+      events.push({ type: "COMBAT_END", outcome });
+      events.push({ type: "LOG", text: `Combat ended: ${outcome}` });
+    }
+  }
+
+  return newState;
+}
+
+function applyMpChange(state, unitId, delta, events) {
+  const u = state.units[unitId];
+  if (!u || !u.alive) return state;
+  const before = u.mp | 0;
+  const after = clamp(0, u.mpMax | 0, before + (delta | 0));
+  const realDelta = after - before;
+
+  const newU = { ...u, mp: after };
+  const newUnits = { ...state.units, [unitId]: newU };
+  const newState = { ...state, units: newUnits };
+
+  if (realDelta !== 0) {
+    events.push({ type: "MP_CHANGE", unitId, delta: realDelta, mpNow: after });
+  }
+  return newState;
+}
+
+function checkOutcome(state) {
+  let partyAlive = false;
+  let enemyAlive = false;
+  for (const id in state.units) {
+    const u = state.units[id];
+    if (!u.alive) continue;
+    if (u.team === "party") partyAlive = true;
+    if (u.team === "enemy") enemyAlive = true;
+  }
+  if (partyAlive && !enemyAlive) return "VICTORY";
+  if (!partyAlive && enemyAlive) return "DEFEAT";
+  if (!partyAlive && !enemyAlive) return "DRAW";
+  return null;
+}
+
+/* =========================
+   Demo (Node-only)
+========================= */
+function makeCircleMask(w, h, r) {
+  const cx = Math.floor(w / 2);
+  const cy = Math.floor(h / 2);
+  const mask = new Array(w * h).fill(false);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = x - cx, dy = y - cy;
+      if ((dx * dx + dy * dy) <= (r * r)) mask[idx(w, x, y)] = true;
+    }
+  }
+  return mask;
+}
+
+function runDemo() {
+  const content = {
+    spells: {
+      magic_shot: { id: "magic_shot", name: "Magic Shot", mpCost: 1, kind: "damage", power: 4, scaling: "WIS", target: "enemy" },
+      minor_heal: { id: "minor_heal", name: "Minor Heal", mpCost: 1, kind: "heal", power: 6, scaling: "WIS", target: "ally" }
+    },
+    items: {
+      potion_minor: { id: "potion_minor", name: "Minor Potion", kind: "heal", amount: 8 }
+    }
+  };
+
+  const w = 11, h = 11, r = 5;
+  const playableMask = makeCircleMask(w, h, r);
+  const blocked = new Array(w * h).fill(false);
+
+  const state0 = createCombat(12345, {
+    gridW: w, gridH: h, playableMask, blocked,
+    units: [
+      {
+        id: "u_em", team: "party", name: "Em",
+        hp: 25, hpMax: 25, mp: 6, mpMax: 6,
+        str: 5, wis: 8, def: 2, res: 2, acc: 2, eva: 1,
+        spd: 4, init: 6, pos: { x: 2, y: 5 }
+      },
+      {
+        id: "m_slime_1", team: "enemy", name: "Slime",
+        hp: 18, hpMax: 18, mp: 0, mpMax: 0,
+        str: 4, wis: 0, def: 1, res: 1, acc: 1, eva: 0,
+        spd: 3, init: 4, pos: { x: 8, y: 5 }
+      }
+    ]
+  });
+
+  let s = state0;
+  const steps = [
+    { type: "COMBAT/MOVE", unitId: "u_em", to: { x: 4, y: 5 } },
+    { type: "COMBAT/CAST_SPELL", casterId: "u_em", spellId: "magic_shot", targetId: "m_slime_1" },
+    { type: "COMBAT/END_TURN" },
+    { type: "COMBAT/MOVE", unitId: "m_slime_1", to: { x: 6, y: 5 } },
+    { type: "COMBAT/ATTACK", attackerId: "m_slime_1", targetId: "u_em" },
+    { type: "COMBAT/END_TURN" },
+    { type: "COMBAT/ATTACK", attackerId: "u_em", targetId: "m_slime_1" },
+    { type: "COMBAT/USE_ITEM", userId: "u_em", itemId: "potion_minor", targetId: "u_em" },
+    { type: "COMBAT/END_TURN" }
+  ];
+
+  // eslint-disable-next-line no-console
+  console.log("== DEMO START ==");
+  // eslint-disable-next-line no-console
+  console.log("Turn order:", s.combat.turnOrder.join(", "));
+  for (const a of steps) {
+    const out = dispatch(s, a, content);
+    s = out.state;
+    // eslint-disable-next-line no-console
+    out.events.forEach(e => console.log(e));
+    if (!s.combat.active) break;
+  }
+  // eslint-disable-next-line no-console
+  console.log("== DEMO END ==");
+}
+
+// Node-only guard (won't auto-run in browser/PlayCanvas)
+if (typeof window === "undefined" && typeof process !== "undefined") {
+  runDemo();
+}
+
+/* =========================
+   Exports (CommonJS + browser global fallback)
+========================= */
+const api = { createCombat, dispatch, getActingUnit, getValidMoves, getValidTargets };
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = api;
+} else {
+  // If you paste into a browser environment, it attaches as window.GameCore
+  // (PlayCanvas can use modules too; this is just a fallback.)
+  // eslint-disable-next-line no-undef
+  this.GameCore = api;
+}
